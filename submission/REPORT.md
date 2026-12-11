@@ -88,12 +88,30 @@ Công suất provider khoảng 6 slot ÷ 0,376 s ≈ 16 req/s. `shop` cần 5 re
 Bucket trong bộ nhớ là cục bộ từng replica. Nếu chạy 3 replica, mỗi cái cho phép rate 6 và burst 10 thì quota thực của một tenant là khoảng 18 req/s và burst 30, gấp 3 lần ý định, và `noisy` cộng `shop` (18 + 5 = 23 req/s) lại vượt công suất 16 req/s. Cách đơn giản là chia quota cho số replica (rate 2 mỗi cái), nhưng khi cân bằng tải lệch thì tenant bị chặn oan. Bản production cần bộ đếm dùng chung, ví dụ Redis với script Lua để "nạp, so sánh, trừ" chạy nguyên tử, hoặc định tuyến cố định mỗi tenant về một replica. Cần quyết định hành vi khi Redis lỗi (fail-open hay fail-closed, hoặc rơi về bucket cục bộ). Provider giới hạn theo token đầu vào mỗi phút (ITPM) chứ không theo số request, nên production nên giới hạn theo token thay vì chỉ theo req/s, vì một request lớn tốn nhiều quota hơn nhiều request nhỏ.
 
 ## Phần D: Capacity, đầu gối, Little's law
-
-**D1.** Đầu gối trước và sau, goodput theo offered: _(điền)_
-
-**D2.** Kiểm Little's law: _(điền)_
-
-**D3.** Số replica cho 60 req/s và giả định: _(điền)_
+ 
+**D1.** Đầu gối trước và sau, goodput theo offered:
+ 
+`lab.py` định nghĩa đầu gối là bậc tải đầu tiên có `good_rate` < 0,99, không phải bậc p95 vượt 800 ms. Mỗi bậc chạy 6 s, tải chia đều cho `shop`, `bank`, `batch` (không có `noisy`), và `goodput_rps` = `good_rate` × số request ÷ 6. Cả ba bản đều có đầu gối ở **16 req/s** (`good_rate` lần lượt 0,9238 / 0,9238 / 0,9429); đến 12 req/s cả ba còn `good_rate` = 1,0 và p95 chỉ 391–406 ms.
+ 
+| offered (req/s) | starter (`results/before/ramp.csv`): good_rate / goodput | tắt shedding (`results/ramp_no_shed/ramp.csv`) | bản cuối (`results/ramp.csv`) |
+|---|---|---|---|
+| 12 | 1,0 / 11,83 | 1,0 / 11,83 | 1,0 / 11,83 |
+| 16 | 0,9238 / 16,17 | 0,9238 / 16,17 | 0,9429 / 16,5 |
+| 20 | 0,3448 / 6,67 | 0,4138 / 8,0 | 0,8534 / 16,5 |
+| 24 | 0,2759 / 6,67 | 0,269 / 6,5 | 0,6828 / 16,5 |
+| 28 | 0,1017 / 3,0 | 0,1017 / 3,0 | 0,5593 / 16,5 |
+ 
+Sau đầu gối, starter có `success_rate` luôn 1,0 nhưng `good_rate` sụp từ 0,92 xuống 0,10 và p95 lên tới 5375 ms ở 28 req/s: mọi request đều được trả lời nhưng hầu hết quá chậm để dùng. Bản cuối giữ goodput phẳng ở 16,5 req/s với p95 chỉ 641–734 ms, và từ 20 req/s trở lên `success_rate` bằng `good_rate`: request nào được nhận thì được phục vụ kịp SLO, phần còn lại bị từ chối nhanh. Ở 16 req/s chúng chưa bằng nhau (0,9524 so với 0,9429): vẫn có 5 request được nhận nhưng trượt SLO, đó là dấu hiệu của đầu gối. Bản tắt shedding vẫn giữ token bucket (6 req/s mỗi tenant) và gần như không tốt hơn starter (goodput 3,0 ở 28 req/s, `good_rate` 0,1017 giống hệt starter), nên đóng góp của bucket nhỏ và cải thiện đến từ shedding; chỉ so starter với bản cuối thì không phân biệt được hai thứ này. Lý do bucket ít tác dụng ở đây: ngưỡng 6 req/s mỗi tenant cao hơn phần chia đều 15 ÷ 3 = 5 req/s, nên ba tenant cộng lại vẫn có thể vượt công suất.
+ 
+**D2.** Kiểm Little's law:
+ 
+Thời gian một request giữ slot lúc không xếp hàng là `total_ms` trong `results/baseline.requests.jsonl` (137 request, tải thấp): trung bình **393,7 ms** (trung vị 390, khoảng 344–562), cao hơn giá trị danh nghĩa 376 ms khoảng 5%. TTFT trung bình đo được là 129,4 ms và TPOT trung bình 8,52 ms (trung vị 8,58), đều cao hơn danh nghĩa (120 ms và 8 ms). Giả thuyết chưa kiểm chứng: TTFT trong log rơi vào các giá trị cách nhau khoảng 15,6 ms (93, 109, 125, 140, 156…), giống độ phân giải của đồng hồ ngủ trên Windows, nên `time.sleep` làm tròn lên và cộng thêm trung bình khoảng 8 ms; phần còn lại có thể là chi phí HTTP và lập lịch luồng của gateway vì TTFT đo từ lúc gateway nhận request. Với S = 6 slot, thông lượng lý thuyết tối đa = S ÷ W = 6 ÷ 0,3937 ≈ **15,2 req/s**. Dùng Little ngược: L = λ × W = 12 × 0,3937 ≈ **4,7** request trong hệ thống ở 12 req/s (dưới 6 slot nên hầu như không có hàng đợi), và 16 × 0,3937 ≈ **6,3** ở 16 req/s (vượt 6 slot nên hàng đợi tăng dần, hệ số sử dụng 16 ÷ 15,2 ≈ 1,05). Điều này giải thích vì sao đầu gối nằm ở 16 req/s.
+ 
+`max_goodput_rps` là 16,17 (starter), 16,17 (tắt shedding) và 16,5 (bản cuối), đều vượt 15,2. Tôi giải thích như sau (suy luận, chưa kiểm chứng): cột `ok` của bản cuối giữ nguyên 99 ở 20, 24 và 28 req/s, tức hệ thống bão hòa ở khoảng 99 request hoàn thành mỗi bậc. 99 request × 0,3937 s ÷ 6 slot ≈ 6,5 s, lớn hơn cửa sổ 6 s, nên một phần request hoàn thành sau khi cửa sổ đã đóng nhưng vẫn được chia cho mẫu số 6 s. Số request thực tế mỗi bậc cũng không đúng bằng offered × 6 (ví dụ 105 ở bậc 16 so với 96). Vậy 15,2 req/s đúng về bậc độ lớn nhưng goodput đo trên cửa sổ 6 s bị thổi phồng khoảng 8%.
+ 
+**D3.** Số replica cho 60 req/s và giả định:
+ 
+Tôi không vận hành ở đầu gối vì ở đó hệ số sử dụng sát 1, hàng đợi không ổn định, và một dao động nhỏ của tải làm TTFT vượt SLO. Điểm làm việc là bậc cuối còn `good_rate` ≥ 0,99, 12 req/s mỗi replica: ở bậc này cả ba bản có `good_rate` = 1,0 và p95 391–406 ms, p99 422–468 ms (`results/ramp.csv`, `results/before/ramp.csv`, `results/ramp_no_shed/ramp.csv`), hệ số sử dụng 12 × 0,3937 ÷ 6 ≈ 79%, L ≈ 4,7. Bậc kế tiếp (16 req/s) đã có `good_rate` < 0,99, và vì ramp chỉ có bước 4 req/s nên điểm thật nằm đâu đó giữa 12 và 16. Khi đó 60 ÷ 12 = **5 replica**, và dự phòng N+1 cho một replica hỏng là **6 replica** (5 replica còn lại vẫn chịu 60 req/s). Nếu dùng đầu gối 16 req/s thì chỉ cần 60 ÷ 16 = 3,75 → 4 replica, nhưng không còn dư nếu một replica hỏng và không có biên cho dao động. Giới hạn ITPM có thể là nút cổ chai trước số slot: `ITPM_PER_KEY` = 60.000 token/phút = 1.000 token/s mỗi khoá (`vlab/provider.py:35`), mỗi request 72 token đầu vào (`results/baseline.requests.jsonl`), nên một khoá chịu được tối đa 1.000 ÷ 72 ≈ 13,9 req/s. Ở 60 req/s chia đều cho ba khoá (`shop`, `bank`, `batch`) mỗi khoá nhận 20 req/s = 1.440 token/s = 86.400 token/phút, vượt hạn mức khoảng 44% (khoảng 31% token bị từ chối), nên 5–6 replica chưa đủ nếu hạn mức khoá giữ 60.000/phút: tổng tối đa chỉ khoảng 3 × 13,9 ≈ 41,7 req/s (55,6 req/s nếu cả bốn khoá, kể cả `noisy`). Cần nâng hạn mức mỗi khoá lên ít nhất 86.400 token/phút (nên có biên, ví dụ ≥ 110.000) hoặc dùng thêm khoá (ít nhất 5 khoá để đạt 60 req/s, 7 khoá nếu chỉ chạy ở 70% hạn mức). Ramp trong lab không phát hiện điều này vì mỗi bậc chỉ đo một replica ở tải thấp hơn nhiều (12 req/s chia ba khoá là 4 req/s mỗi khoá). Giả định: tải chia đều giữa replica, W không đổi khi scale, provider scale tuyến tính, hạn mức ITPM tính theo khoá nên nhiều replica dùng chung một khoá chia nhau cùng một hạn mức. Ramp đo gateway và provider như một khối nên không cho biết công suất riêng của gateway; tôi giả định gateway không phải nút cổ chai vì mỗi request chỉ tốn CPU nhỏ so với 0,39 s chờ provider, và để kiểm chứng cần đo gateway riêng. Token bucket theo tenant ở mỗi replica làm quota thực của tenant nhân với số replica (xem C3).
 
 ## Phần E: Cảnh báo, runbook, postmortem
 
