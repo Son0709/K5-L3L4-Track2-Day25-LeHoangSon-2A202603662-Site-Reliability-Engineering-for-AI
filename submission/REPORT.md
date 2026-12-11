@@ -40,12 +40,28 @@ Hai cách ra cùng một số vì giả định tải cố định 300 req/phút
 
 | Thay đổi | errors: success / p95 / amp | outage: success / p95 / amp | ratelimit: success / p95 / amp |
 |---|---|---|---|
-| starter (`results/before/chaos.json`) | _(điền)_ | _(điền)_ | _(điền)_ |
-| _(điền)_ | _(điền)_ | _(điền)_ | _(điền)_ |
+| starter (`results/before/chaos.json`) | 0,7681 / 172 ms / ×1,0 | 0,0 / không có / ×1,0 | 0,8395 / 188 ms / ×1,0 |
+| `is_retryable` = {429, 502, 503, 504} + `max_attempts` = 3 (`results/step1_retry/chaos.json`) | 0,9855 / 172 ms / ×1,275 | 0,0 / không có / ×3,0 | 0,8519 / 203 ms / ×1,333 |
+| `backoff_delay`: full jitter (cửa sổ 0,1 s / 0,2 s), 429 chờ U(0,15; 0,3) s (`results/step2_backoff/chaos.json`) | 1,0 / 297 ms / ×1,29 | 0,0 / không có / ×3,0 | 0,8642 / 282 ms / ×1,358 |
+| `CircuitBreaker` ba trạng thái, ngưỡng 5 lỗi liên tiếp, `reset_s` = 2 s, một probe ở half-open (`results/step3_breaker/chaos.json`) | 1,0 / 266 ms / ×1,29 | 0,0 / không có / ×0,304 (21 lượt gọi, trước đó 207) | 0,8272 / 391 ms / ×1,21 |
+| `fallback_model` = `fallback-small` (`results/step4_fallback/chaos.json`) | 1,0 / 281 ms / ×1,29 | 1,0 / 250 ms / ×1,304 (`fallback_share` = 1,0) | 0,8272 / 375 ms / ×1,272 (`fallback_share` = 0,0149) |
 
-**B2.** Status được retry và lý do: _(điền)_
+**B2.** Status được retry và lý do: 
 
-**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: _(điền)_
+Tôi retry 429, 502, 503, 504 và không retry các 4xx còn lại (400, 401, 403…). Các 4xx trừ 429 là lỗi do chính request hoặc thông tin xác thực, nên gửi lại cùng nội dung cho cùng kết quả. Retry không có ích mà còn có hại: với `max_attempts` = 3, mỗi request 400 tốn thêm hai lượt gọi vô ích và làm tăng amplification; với 401 lặp lại thì ngoài lãng phí còn có thể kích hoạt chống brute-force hoặc khoá tài khoản ở provider thật. Trong lab, 400 là model không tồn tại, còn 401 không bao giờ tới hook vì gateway trả trước khi gọi provider (`vlab/gateway.py:122-124`). 429 retry được vì bucket ITPM nạp lại theo thời gian, nhưng chỉ có ích khi đợi đủ, nên phần chờ do `backoff_delay` chịu trách nhiệm. 503 do `error_rate` ngẫu nhiên thì lần sau có thể thành công; 503 do model sập thì retry vô ích, và đó là việc của circuit breaker. 502 (stream 200 nhưng không có token) là lỗi tạm và client chưa nhận gì nên retry an toàn. 504 nghĩa là gateway không biết provider đã xử lý xong chưa. Với chat completion thì retry không gây tác dụng phụ trong lab, nhưng ngoài lab có thể bị tính tiền token hai lần hoặc chạy tool hai lần, nên cần idempotency key.
+ 
+Mock provider không bao giờ trả 500 nên tôi không đưa 500 vào `RETRYABLE` và không có số đo nào cho nó. Với provider thật, tôi sẽ thêm 500 (và các mã quá tải như 529) vì lỗi server thường là tạm thời. Rủi ro là "poison request" gây 500 lặp lại, nên phải giới hạn bằng `max_attempts` và circuit breaker.
+
+**B3.** Đánh đổi `retry-after` với TTFT ở `ratelimit`: Provider luôn làm tròn `retry-after` lên ít nhất 1 s (`vlab/provider.py:162`), trong khi thời gian bucket cần nạp thật chỉ khoảng 72 token ÷ 250 token/s ≈ 0,29 s (ITPM 15.000/phút). Chờ đủ `retry-after` làm TTFT của request đó từ 1.000 ms trở lên, vượt SLO 800 ms, nên request thành công nhưng không còn "tốt". Tôi coi `retry-after` là cận trên, kẹp vào 0,3 s với jitter trong [0,15; 0,3] s. Từng lần riêng lẻ có khoảng 8% khả năng chờ đủ 0,288 s; tổng hai lần retry (≥ 0,3 s) mới phủ được thời gian nạp. Trường hợp xấu nhất chờ 0,6 s cộng TTFT phục vụ tối đa khoảng 0,16 s là khoảng 0,76 s, sát SLO. Tôi đã đo cả hai hướng trên cùng kịch bản `ratelimit` (cùng seed, cùng policy khác duy nhất nhánh 429: chờ đúng `retry_after_s` thay cho U(0,15; 0,3) s; kết quả ở `results/b3_wait_full/chaos.json`):
+
+| Nhánh 429 | success | good_rate | p95 TTFT | p99 TTFT | amplification | fallback_share | số request TTFT > 800 ms |
+|---|---|---|---|---|---|---|---|
+| kẹp 0,3 s, có jitter (`results/step4_fallback/chaos.json`) | 0,8272 (67/81) | 0,8272 | 375 ms | 407 ms | ×1,272 | 0,0149 | 0 |
+| chờ đủ `retry-after` (`results/b3_wait_full/chaos.json`) | 0,9383 (76/81) | 0,7901 | 2078 ms | 4078 ms | ×1,457 | 0,1053 | 12 |
+
+Chờ đủ `retry-after` cứu thêm 9 request (success 0,8272 → 0,9383) vì trong 1 s bucket nạp thêm khoảng 250 token ≈ 3 request, nhưng chi phí là TTFT: 12 request thành công có TTFT trên 800 ms (cao nhất 4078 ms), nên `good_rate` giảm xuống 0,7901, thấp hơn bản kẹp 0,3 s (0,8272), và p95 = 2078 ms vượt SLO 800 ms. Tôi chọn kẹp 0,3 s: với SLO TTFT p95 ≤ 800 ms, một request thành công nhưng chậm không còn được tính là tốt, và bản chờ đủ làm hỏng chính SLO latency. Cái giá là mất 9 request thành công (và dùng 6 lượt gọi tối đa cho một số request), nên nếu sản phẩm chấp nhận chậm thì có thể chọn hướng ngược lại.
+ 
+Giới hạn thật của kịch bản này không nằm ở backoff mà ở dung lượng bucket: trong 10 s bucket cho qua khoảng 2.500 + 250 × 10 = 5.000 token ≈ 69,4 request trên tổng 81 request. Số đo thực là 68 request thành công ở starter (0,8395, `results/before/chaos.json`), 69 ở bước 1 (0,8519, `results/step1_retry/chaos.json`) và 70 ở bước 2 (0,8642, `results/step2_backoff/chaos.json`). Starter chưa chạm trần, và bước 2 vượt 69 vì các lần retry kéo dài thời gian xử lý thêm khoảng 0,6 s, đủ để bucket nạp thêm khoảng 150 token ≈ 2 request cho các request đến cuối cửa sổ. Vậy với các bản chờ ngắn (≤ 0,3 s mỗi lần), success của kịch bản này nằm trong khoảng 68–71 request (≈ 0,84–0,88): retry chỉ dời thời điểm request được phục vụ, không tạo thêm dung lượng đáng kể. Chờ càng lâu thì bucket nạp thêm càng nhiều: bản chờ đủ `retry-after` đạt 76/81 (0,9383, `results/b3_wait_full/chaos.json`), nhưng bằng cách đổi thời gian lấy dung lượng và phá SLO TTFT như bảng trên. Breaker còn làm giảm success xuống 0,8272 (67/81) vì từ chối request trong lúc mở trong khi bucket vẫn nạp token (`results/step3_breaker/chaos.json`). Ngoài ra `record()` không phân biệt 429 với 503, và breaker chung cho mọi tenant (`vlab/gateway.py:71-76`), nên 429 của một tenant có thể làm breaker mở và chặn cả tenant khác; hạn chế này được xử lý ở Phần C.
 
 ## Phần C: Công bằng giữa tenant và load shedding
 
