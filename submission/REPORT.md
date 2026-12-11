@@ -64,12 +64,28 @@ Chờ đủ `retry-after` cứu thêm 9 request (success 0,8272 → 0,9383) vì 
 Giới hạn thật của kịch bản này không nằm ở backoff mà ở dung lượng bucket: trong 10 s bucket cho qua khoảng 2.500 + 250 × 10 = 5.000 token ≈ 69,4 request trên tổng 81 request. Số đo thực là 68 request thành công ở starter (0,8395, `results/before/chaos.json`), 69 ở bước 1 (0,8519, `results/step1_retry/chaos.json`) và 70 ở bước 2 (0,8642, `results/step2_backoff/chaos.json`). Starter chưa chạm trần, và bước 2 vượt 69 vì các lần retry kéo dài thời gian xử lý thêm khoảng 0,6 s, đủ để bucket nạp thêm khoảng 150 token ≈ 2 request cho các request đến cuối cửa sổ. Vậy với các bản chờ ngắn (≤ 0,3 s mỗi lần), success của kịch bản này nằm trong khoảng 68–71 request (≈ 0,84–0,88): retry chỉ dời thời điểm request được phục vụ, không tạo thêm dung lượng đáng kể. Chờ càng lâu thì bucket nạp thêm càng nhiều: bản chờ đủ `retry-after` đạt 76/81 (0,9383, `results/b3_wait_full/chaos.json`), nhưng bằng cách đổi thời gian lấy dung lượng và phá SLO TTFT như bảng trên. Breaker còn làm giảm success xuống 0,8272 (67/81) vì từ chối request trong lúc mở trong khi bucket vẫn nạp token (`results/step3_breaker/chaos.json`). Ngoài ra `record()` không phân biệt 429 với 503, và breaker chung cho mọi tenant (`vlab/gateway.py:71-76`), nên 429 của một tenant có thể làm breaker mở và chặn cả tenant khác; hạn chế này được xử lý ở Phần C.
 
 ## Phần C: Công bằng giữa tenant và load shedding
-
-**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`: _(điền)_
-
-**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau: _(điền)_
-
-**C3.** Token bucket khi có nhiều replica và bản production: _(điền)_
+ 
+**C1.** Cách chọn `tenant_rate_per_s`, `tenant_burst`:
+ 
+Công suất provider khoảng 6 slot ÷ 0,376 s ≈ 16 req/s. `shop` cần 5 req/s nên tôi đặt `tenant_rate_per_s` = 6,0 (dư khoảng 20%). Với `shop` 5 req/s và `noisy` bị chặn ở 6 req/s, tổng tải được nhận khoảng 11 req/s, thấp hơn công suất nên không có hàng đợi. `tenant_burst` = 10 (khoảng 1,7 s ở mức 6 req/s) để tenant hợp lệ chịu được dao động tải. Quota riêng từng tenant không bảo đảm tổng nằm trong công suất: nếu cả bốn tenant cùng chạm quota thì 4 × 6 = 24 req/s > 16, nên cần load shedding làm lớp thứ hai. Đây là suy luận, không có số đo: kịch bản `fairness` chỉ có hai tenant hoạt động nên chưa kiểm tra được trường hợp bốn tenant cùng chạm quota. Đánh đổi của `burst` (giả thuyết, chưa kiểm chứng bằng log): bucket khởi tạo đầy nên `noisy` xả ngay 10 request, và ở giây đầu `inflight` có thể chạm `max_inflight` = 14, có thể là lý do 2 request bị shed (xem C2). Giảm `burst` giảm hiện tượng này nhưng làm tenant hợp lệ chịu dao động kém hơn; tăng `max_inflight` lên 16 thì chỉ còn khoảng 20 ms dư so với SLO 800 ms theo tính Little.
+ 
+**C2.** 503 sớm so với xếp hàng, số `shop`/`noisy` trước và sau:
+ 
+| Cấu hình | shop good_rate | shop p95 | noisy good_rate | status shop | status noisy |
+|---|---|---|---|---|---|
+| trước (`results/before/fairness.json`) | 0,1111 | 9985 ms | 0,0754 | 200×30, 503×6 | 200×263, 429×4, 503×38 |
+| bucket 6/10 (`results/c_step1_bucket/fairness.json`) | 1,0 | 531 ms | 0,2262 | 200×36 | 200×69, 429×236 |
+| bucket + shedding (`results/c_step2_shed/fairness.json`) | 0,9722 | 359 ms | 0,223 | 200×35, 503×1 | 200×68, 429×236, 503×1 |
+ 
+**Bucket.** Bucket đưa `shop.good_rate` từ 0,1111 lên 1,0 vì tải thực giảm từ khoảng 35 xuống khoảng 11 req/s, dưới công suất 16 req/s, nên hàng đợi biến mất.
+ 
+**Shedding.** Ở `fairness` shedding không cải thiện thêm. Nó kích hoạt 2 lần ngay giây đầu (request #17 và #18), có thể do burst đẩy `inflight` lên 14 (chưa kiểm chứng bằng log), và làm `shop` mất 1 request (1,0 xuống 0,9722) vì `should_shed` không biết tenant. Chênh lệch p95 (531 xuống 359 ms) dựa trên khoảng 2 điểm của 36 mẫu nên nằm trong nhiễu, không gán cho shedding. Lợi ích thật nằm ở Phần D: ở 28 req/s goodput còn 16,5 req/s khi có shedding so với 3,0 khi không có (`results/ramp.csv` so với `results/ramp_no_shed/ramp.csv`). Cơ chế: request xếp hàng vẫn giữ chỗ và thời gian chờ cộng thẳng vào TTFT (định luật Little), nên làm cả các request đến sau trượt SLO; trả 503 ngay giải phóng công suất cho những request còn kịp trong 800 ms. Ở dòng "trước", 293 request trả 200 nhưng 266 trong số đó có TTFT trên 800 ms, tức `success_rate` 0,86 nhưng hầu hết câu trả lời quá chậm để dùng (`results/before/fairness.requests.jsonl`).
+ 
+**Breaker.** Ở dòng "trước", toàn bộ 44 request 503 (38 của `noisy`, 6 của `shop`) có `reason` = `breaker_open` và `attempts` = 0, tức bị circuit breaker từ chối mà không gọi provider. Breaker dùng chung cho mọi tenant nên 6 request của `shop` bị chặn oan vì `noisy` làm provider quá tải; đây là bằng chứng đo được cho hạn chế đã nêu ở B3.
+ 
+**C3.** Token bucket khi có nhiều replica và bản production:
+ 
+Bucket trong bộ nhớ là cục bộ từng replica. Nếu chạy 3 replica, mỗi cái cho phép rate 6 và burst 10 thì quota thực của một tenant là khoảng 18 req/s và burst 30, gấp 3 lần ý định, và `noisy` cộng `shop` (18 + 5 = 23 req/s) lại vượt công suất 16 req/s. Cách đơn giản là chia quota cho số replica (rate 2 mỗi cái), nhưng khi cân bằng tải lệch thì tenant bị chặn oan. Bản production cần bộ đếm dùng chung, ví dụ Redis với script Lua để "nạp, so sánh, trừ" chạy nguyên tử, hoặc định tuyến cố định mỗi tenant về một replica. Cần quyết định hành vi khi Redis lỗi (fail-open hay fail-closed, hoặc rơi về bucket cục bộ). Provider giới hạn theo token đầu vào mỗi phút (ITPM) chứ không theo số request, nên production nên giới hạn theo token thay vì chỉ theo req/s, vì một request lớn tốn nhiều quota hơn nhiều request nhỏ.
 
 ## Phần D: Capacity, đầu gối, Little's law
 
